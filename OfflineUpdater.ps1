@@ -190,6 +190,23 @@ param (
 )
 
 #region: Functions
+function Format-ScanDuration {
+    param([Parameter(Mandatory = $true)] [timespan]$Duration)
+    $TotalSec = [Math]::Max(0, [int][Math]::Round($Duration.TotalSeconds))
+    $Hours = [int][Math]::Floor($TotalSec / 3600)
+    $Minutes = [int][Math]::Floor(($TotalSec % 3600) / 60)
+    $Seconds = [int]($TotalSec % 60)
+    if ($Hours -gt 0) {
+        return "{0}h {1:D2}m {2:D2}s" -f $Hours, $Minutes, $Seconds
+    }
+    elseif ($Minutes -gt 0) {
+        return "{0}m {1:D2}s" -f $Minutes, $Seconds
+    }
+    else {
+        return "{0}s" -f $Seconds
+    }
+}
+
 function Get-TargetComputers {
     [CmdletBinding()]
     param(
@@ -820,6 +837,7 @@ if ($Scan) {
 
         $HostResult = $null
         $ScanJob = $null
+        $HostStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         try {
             $WarnText = $null
             $ScanJob = Start-Job -ScriptBlock {
@@ -836,9 +854,30 @@ if ($Scan) {
                 }
             } -ArgumentList $Endpoint, $Catalog, $Modules
 
-            $CompletedJob = Wait-Job -Job $ScanJob -Timeout $ScanTimeout
+            $CompletedJob = $null
+            while ($true) {
+                $CompletedJob = Wait-Job -Job $ScanJob -Timeout 1
+                if ($null -ne $CompletedJob) {
+                    break
+                }
+                $ElapsedSec = [int]$HostStopwatch.Elapsed.TotalSeconds
+                $RemainingSec = [Math]::Max(0, $ScanTimeout - $ElapsedSec)
+                $ElapsedStr = Format-ScanDuration -Duration $HostStopwatch.Elapsed
+                $RemainingStr = Format-ScanDuration -Duration ([TimeSpan]::FromSeconds($RemainingSec))
+                $Pct = [Math]::Min(100, [int](($ElapsedSec / [double]$ScanTimeout) * 100))
+                Write-Progress -Id 1 -Activity "Scanning $Endpoint" -Status "Elapsed: $ElapsedStr | Remaining timeout: $RemainingStr" -PercentComplete $Pct
+                if ($ElapsedSec -ge $ScanTimeout) {
+                    $CompletedJob = $null
+                    break
+                }
+            }
+            Write-Progress -Id 1 -Activity "Scanning $Endpoint" -Completed
+
+            $HostStopwatch.Stop()
+            $ScanDurationStr = Format-ScanDuration -Duration $HostStopwatch.Elapsed
+
             if ($null -eq $CompletedJob) {
-                Write-Host "[Timeout] (Scan hung past ${ScanTimeout}s on $Endpoint - bypassed)" -ForegroundColor Yellow
+                Write-Host "[Timeout] (Scan hung past ${ScanTimeout}s on $Endpoint - bypassed) [$ScanDurationStr]" -ForegroundColor Yellow
                 Stop-Job -Job $ScanJob -ErrorAction SilentlyContinue
                 Remove-Job -Job $ScanJob -Force -ErrorAction SilentlyContinue
                 $ScanJob = $null
@@ -860,31 +899,34 @@ if ($Scan) {
                 throw [System.Management.Automation.RuntimeException]::new("Unreachable via WSMan: $($connFail -join ' | ')")
             }
             $MissingCount = ($HostResult.KBUpdate | Where-Object { $_ } | Sort-Object -Unique).Count
-            Write-Host "[Success] ($MissingCount missing)" -ForegroundColor Green
+            Write-Host "[Success] ($MissingCount missing) [$ScanDurationStr]" -ForegroundColor Green
             $HostResult # emit to $ScanResults
         } catch {
+            $HostStopwatch.Stop()
+            $ScanDurationStr = Format-ScanDuration -Duration $HostStopwatch.Elapsed
+            Write-Progress -Id 1 -Activity "Scanning $Endpoint" -Completed
             if ($ScanJob) {
                 Stop-Job -Job $ScanJob -ErrorAction SilentlyContinue
                 Remove-Job -Job $ScanJob -Force -ErrorAction SilentlyContinue
             }
             $msg = $_.Exception.Message
             if ($msg -match "The property 'KBUpdate' cannot be found on this object") {
-                Write-Host "[Success] (0 missing)" -ForegroundColor Green
+                Write-Host "[Success] (0 missing) [$ScanDurationStr]" -ForegroundColor Green
                 $HostResult
             }
             elseif ($msg -match "The property 'Count' cannot be found on this object") {
-                Write-Host "[Success] (1 missing)" -ForegroundColor Green
+                Write-Host "[Success] (1 missing) [$ScanDurationStr]" -ForegroundColor Green
                 $HostResult
             }
             elseif ($msg -match 'WSMan|Start-JobProcess|could not launch a host process|Connecting to remote server|The remote procedure call failed') {
-                Write-Host "[Failure] (Remoting/WinRM unhealthy on $Endpoint - host skipped. Check WinRM service.)" -ForegroundColor Red
+                Write-Host "[Failure] (Remoting/WinRM unhealthy on $Endpoint - host skipped. Check WinRM service.) [$ScanDurationStr]" -ForegroundColor Red
             }
             elseif ((Test-Path $Certificates) -and
                 ($msg -match 'certificat|SSL|trust|0x800B')) {
-                Write-Host "[Possible Certificate Issue] (Updating Microsoft Root Certificates)" -ForegroundColor Cyan
+                Write-Host "[Possible Certificate Issue] (Updating Microsoft Root Certificates) [$ScanDurationStr]" -ForegroundColor Cyan
                 Install-RootCerts -ComputerNames $Endpoint -CertPath $Certificates
             } else {
-                Write-Host "[Failure] ($msg)" -ForegroundColor Red
+                Write-Host "[Failure] ($msg) [$ScanDurationStr]" -ForegroundColor Red
             }
         }
     }
