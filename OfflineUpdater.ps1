@@ -39,6 +39,9 @@
 .PARAMETER Results
     Directory where compliance reports and missing KB lists are exported. Defaults to \scanresults\ subirectory of WorkingFolder.
 
+.PARAMETER ScanTimeout
+    Maximum time in seconds to wait for a single host scan before timing out and skipping the host. Defaults to 900 (15 minutes).
+
 .PARAMETER PreparePackage
     Switch to download the needed modules and the latest wsusscn2.cab.
 
@@ -135,6 +138,11 @@ param (
     [Parameter(Mandatory = $false)]
     [alias("H", "Hosts", "Host", "Computer")]
     [string[]]$Computers = ($Env:COMPUTERNAME),
+
+    [Parameter(Mandatory = $false)]
+    [alias("Timeout")]
+    [ValidateRange(10, 14400)]
+    [int]$ScanTimeout = 900,
 
     [Parameter(Mandatory = $false)]
     [alias("P", "Prepare", "Package", "Update", "UpdatePackage")]
@@ -810,9 +818,40 @@ if ($Scan) {
             }
         }
 
-         try{
+        $HostResult = $null
+        $ScanJob = $null
+        try {
             $WarnText = $null
-            $HostResult = Get-KbNeededUpdate -ComputerName $Endpoint -ScanFilePath $Catalog -Force -WarningVariable WarnText 3>$null #-Verbose
+            $ScanJob = Start-Job -ScriptBlock {
+                param($TargetHost, $ScanCatalog, $ModDir)
+                if ($ModDir -and (Test-Path -Path $ModDir)) {
+                    $env:PSModulePath = "$ModDir;$env:PSModulePath"
+                }
+                Import-Module kbupdate -ErrorAction Stop
+                $jobWarnings = $null
+                $out = Get-KbNeededUpdate -ComputerName $TargetHost -ScanFilePath $ScanCatalog -Force -WarningVariable jobWarnings 3>$null
+                [PSCustomObject]@{
+                    Data     = $out
+                    Warnings = @($jobWarnings)
+                }
+            } -ArgumentList $Endpoint, $Catalog, $Modules
+
+            $CompletedJob = Wait-Job -Job $ScanJob -Timeout $ScanTimeout
+            if ($null -eq $CompletedJob) {
+                Write-Host "[Timeout] (Scan hung past ${ScanTimeout}s on $Endpoint - bypassed)" -ForegroundColor Yellow
+                Stop-Job -Job $ScanJob -ErrorAction SilentlyContinue
+                Remove-Job -Job $ScanJob -Force -ErrorAction SilentlyContinue
+                $ScanJob = $null
+                continue
+            }
+
+            $JobPayload = Receive-Job -Job $ScanJob -ErrorAction Stop
+            Remove-Job -Job $ScanJob -Force -ErrorAction SilentlyContinue
+            $ScanJob = $null
+
+            $HostResult = $JobPayload.Data
+            $WarnText = $JobPayload.Warnings
+
             $connFail = $WarnText | Where-Object {
                 $_ -match 'Start-JobProcess' -or $_ -match 'WSMan' -or
                 $_ -match 'Connecting to remote server' -or $_ -match 'error'
@@ -824,6 +863,10 @@ if ($Scan) {
             Write-Host "[Success] ($MissingCount missing)" -ForegroundColor Green
             $HostResult # emit to $ScanResults
         } catch {
+            if ($ScanJob) {
+                Stop-Job -Job $ScanJob -ErrorAction SilentlyContinue
+                Remove-Job -Job $ScanJob -Force -ErrorAction SilentlyContinue
+            }
             $msg = $_.Exception.Message
             if ($msg -match "The property 'KBUpdate' cannot be found on this object") {
                 Write-Host "[Success] (0 missing)" -ForegroundColor Green
