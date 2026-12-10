@@ -207,6 +207,86 @@ function Format-ScanDuration {
     }
 }
 
+function Invoke-TimedJob {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$ScriptBlock,
+
+        [Parameter(Mandatory = $false)]
+        [object[]]$ArgumentList = @(),
+
+        [Parameter(Mandatory = $true)]
+        [int]$TimeoutSeconds,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Activity,
+
+        [Parameter(Mandatory = $false)]
+        [int]$ProgressId = 1
+    )
+
+    $Job = $null
+    $Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $Job = Start-Job -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList
+
+        $CompletedJob = $null
+        while ($true) {
+            $CompletedJob = Wait-Job -Job $Job -Timeout 1
+            if ($null -ne $CompletedJob) {
+                break
+            }
+            $ElapsedSec = [int]$Stopwatch.Elapsed.TotalSeconds
+            $RemainingSec = [Math]::Max(0, $TimeoutSeconds - $ElapsedSec)
+            $ElapsedStr = Format-ScanDuration -Duration $Stopwatch.Elapsed
+            $RemainingStr = Format-ScanDuration -Duration ([TimeSpan]::FromSeconds($RemainingSec))
+            $Pct = [Math]::Min(100, [int](($ElapsedSec / [double][Math]::Max(1, $TimeoutSeconds)) * 100))
+            Write-Progress -Id $ProgressId -Activity $Activity -Status "Elapsed: $ElapsedStr | Remaining timeout: $RemainingStr" -PercentComplete $Pct
+            if ($ElapsedSec -ge $TimeoutSeconds) {
+                $CompletedJob = $null
+                break
+            }
+        }
+        Write-Progress -Id $ProgressId -Activity $Activity -Completed
+
+        $Stopwatch.Stop()
+        $DurationStr = Format-ScanDuration -Duration $Stopwatch.Elapsed
+
+        if ($null -eq $CompletedJob) {
+            Stop-Job -Job $Job -ErrorAction SilentlyContinue
+            Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
+            $Job = $null
+            return [PSCustomObject]@{
+                TimedOut = $true
+                Output   = $null
+                Duration = $DurationStr
+                Stopwatch = $Stopwatch
+            }
+        }
+
+        $Output = Receive-Job -Job $Job -ErrorAction Stop
+        Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
+        $Job = $null
+
+        return [PSCustomObject]@{
+            TimedOut  = $false
+            Output    = $Output
+            Duration  = $DurationStr
+            Stopwatch = $Stopwatch
+        }
+    }
+    catch {
+        $Stopwatch.Stop()
+        Write-Progress -Id $ProgressId -Activity $Activity -Completed
+        if ($Job) {
+            Stop-Job -Job $Job -ErrorAction SilentlyContinue
+            Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
 function Get-TargetComputers {
     [CmdletBinding()]
     param(
@@ -362,7 +442,8 @@ function Install-DefenderUpdates {
     param(
         [Parameter(Mandatory = $true)] [string[]]$TargetEndpoints,
         [Parameter(Mandatory = $true)] [string]$DefenderUpdatesPath,
-        [string]$ShareName = "DefenderUpdates"
+        [string]$ShareName = "DefenderUpdates",
+        [int]$StatusTimeout = 60
     )
 
     Write-Host "--- Deploying Defender Platform & Signatures ---" -ForegroundColor Gray
@@ -393,6 +474,7 @@ function Install-DefenderUpdates {
             }
             
             $StatusBlock = {
+                param($TargetComputer, $LocalFlag)
                 $OSArch = (Get-CimInstance Win32_OperatingSystem).OSArchitecture
                 $ArchKey = if ($OSArch -match "64-bit") { "x64" } elseif ($OSArch -match "arm") { "arm64" } else { "x86" }
                 $ActiveAV = Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | 
@@ -401,7 +483,11 @@ function Install-DefenderUpdates {
                     return @{ Skip = $true; Reason = "Third-party AV ($($ActiveAV.displayName)) active."; ArchKey = $ArchKey }
                 }
                 try {
-                    $Status = Get-MpComputerStatus -ErrorAction Stop
+                    $Status = if ($LocalFlag) {
+                        Get-MpComputerStatus -ErrorAction Stop
+                    } else {
+                        Invoke-Command -ComputerName $TargetComputer -ScriptBlock { Get-MpComputerStatus -ErrorAction Stop } -ErrorAction Stop
+                    }
                     return @{
                         Skip         = $false
                         PlatformVer  = [version]$Status.AMProductVersion
@@ -421,7 +507,12 @@ function Install-DefenderUpdates {
                 }
             }
 
-            $RemoteStatus = if ($IsLocal) { & $StatusBlock } else { Invoke-Command -Session $Session -ScriptBlock $StatusBlock }
+            $StatusJobResult = Invoke-TimedJob -ScriptBlock $StatusBlock -ArgumentList $Computer, $IsLocal -TimeoutSeconds $StatusTimeout -Activity "Checking Defender Status on $Computer"
+            if ($StatusJobResult.TimedOut) {
+                Write-Host "`t[Timeout] (Defender status check hung past ${StatusTimeout}s on $Computer - bypassed) [$($StatusJobResult.Duration)]" -ForegroundColor Yellow
+                continue
+            }
+            $RemoteStatus = $StatusJobResult.Output
 
             if ($RemoteStatus.Skip) {
                 Write-Host "`t[SKIP] ($($RemoteStatus.Reason))" -ForegroundColor Yellow
@@ -836,11 +927,9 @@ if ($Scan) {
         }
 
         $HostResult = $null
-        $ScanJob = $null
-        $HostStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $ScanDurationStr = "0s"
         try {
-            $WarnText = $null
-            $ScanJob = Start-Job -ScriptBlock {
+            $ScanJobBlock = {
                 param($TargetHost, $ScanCatalog, $ModDir)
                 if ($ModDir -and (Test-Path -Path $ModDir)) {
                     $env:PSModulePath = "$ModDir;$env:PSModulePath"
@@ -852,42 +941,17 @@ if ($Scan) {
                     Data     = $out
                     Warnings = @($jobWarnings)
                 }
-            } -ArgumentList $Endpoint, $Catalog, $Modules
-
-            $CompletedJob = $null
-            while ($true) {
-                $CompletedJob = Wait-Job -Job $ScanJob -Timeout 1
-                if ($null -ne $CompletedJob) {
-                    break
-                }
-                $ElapsedSec = [int]$HostStopwatch.Elapsed.TotalSeconds
-                $RemainingSec = [Math]::Max(0, $ScanTimeout - $ElapsedSec)
-                $ElapsedStr = Format-ScanDuration -Duration $HostStopwatch.Elapsed
-                $RemainingStr = Format-ScanDuration -Duration ([TimeSpan]::FromSeconds($RemainingSec))
-                $Pct = [Math]::Min(100, [int](($ElapsedSec / [double]$ScanTimeout) * 100))
-                Write-Progress -Id 1 -Activity "Scanning $Endpoint" -Status "Elapsed: $ElapsedStr | Remaining timeout: $RemainingStr" -PercentComplete $Pct
-                if ($ElapsedSec -ge $ScanTimeout) {
-                    $CompletedJob = $null
-                    break
-                }
             }
-            Write-Progress -Id 1 -Activity "Scanning $Endpoint" -Completed
 
-            $HostStopwatch.Stop()
-            $ScanDurationStr = Format-ScanDuration -Duration $HostStopwatch.Elapsed
+            $JobOutcome = Invoke-TimedJob -ScriptBlock $ScanJobBlock -ArgumentList $Endpoint, $Catalog, $Modules -TimeoutSeconds $ScanTimeout -Activity "Scanning $Endpoint"
+            $ScanDurationStr = $JobOutcome.Duration
 
-            if ($null -eq $CompletedJob) {
+            if ($JobOutcome.TimedOut) {
                 Write-Host "[Timeout] (Scan hung past ${ScanTimeout}s on $Endpoint - bypassed) [$ScanDurationStr]" -ForegroundColor Yellow
-                Stop-Job -Job $ScanJob -ErrorAction SilentlyContinue
-                Remove-Job -Job $ScanJob -Force -ErrorAction SilentlyContinue
-                $ScanJob = $null
                 continue
             }
 
-            $JobPayload = Receive-Job -Job $ScanJob -ErrorAction Stop
-            Remove-Job -Job $ScanJob -Force -ErrorAction SilentlyContinue
-            $ScanJob = $null
-
+            $JobPayload = $JobOutcome.Output
             $HostResult = $JobPayload.Data
             $WarnText = $JobPayload.Warnings
 
@@ -902,13 +966,6 @@ if ($Scan) {
             Write-Host "[Success] ($MissingCount missing) [$ScanDurationStr]" -ForegroundColor Green
             $HostResult # emit to $ScanResults
         } catch {
-            $HostStopwatch.Stop()
-            $ScanDurationStr = Format-ScanDuration -Duration $HostStopwatch.Elapsed
-            Write-Progress -Id 1 -Activity "Scanning $Endpoint" -Completed
-            if ($ScanJob) {
-                Stop-Job -Job $ScanJob -ErrorAction SilentlyContinue
-                Remove-Job -Job $ScanJob -Force -ErrorAction SilentlyContinue
-            }
             $msg = $_.Exception.Message
             if ($msg -match "The property 'KBUpdate' cannot be found on this object") {
                 Write-Host "[Success] (0 missing) [$ScanDurationStr]" -ForegroundColor Green
