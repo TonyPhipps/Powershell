@@ -468,6 +468,7 @@ function Install-DefenderUpdates {
         Write-Host "Checking Defender Status for $($Computer)... " -ForegroundColor Gray
         $Session = $null
         $IsLocal = ($Computer -eq $env:COMPUTERNAME -or $Computer -eq "localhost" -or $Computer -eq "127.0.0.1")
+        $StepErrors = [System.Collections.Generic.List[string]]::new()
         try {
             if (-not $IsLocal) {
                 $Session = New-PSSession -ComputerName $Computer -ErrorAction Stop
@@ -526,49 +527,89 @@ function Install-DefenderUpdates {
                 
                 $PlatformBlock = {
                     param($InstallerPath)
-                    Start-Process -FilePath $InstallerPath -ArgumentList "/quiet", "/norestart" -Wait
-                    Remove-Item -Path $InstallerPath -Force
+                    try {
+                        $Proc = Start-Process -FilePath $InstallerPath -ArgumentList "/quiet", "/norestart" -Wait -PassThru -ErrorAction Stop
+                        if ($Proc.ExitCode -ne 0 -and $Proc.ExitCode -ne 3010) {
+                            return @{ Ok = $false; Error = "Platform installer exited with code $($Proc.ExitCode)" }
+                        }
+                        return @{ Ok = $true; RebootNeeded = ($Proc.ExitCode -eq 3010) }
+                    }
+                    catch {
+                        return @{ Ok = $false; Error = $_.Exception.Message }
+                    }
+                    finally {
+                        Remove-Item -Path $InstallerPath -Force -ErrorAction SilentlyContinue
+                    }
                 }
 
-                if ($IsLocal) {
-                    Copy-Item -Path $Match.LocalPath -Destination $StagingPath -Force
+                $PlatResult = if ($IsLocal) {
+                    Copy-Item -Path $Match.LocalPath -Destination $StagingPath -Force -ErrorAction Stop
                     & $PlatformBlock -InstallerPath $StagingPath
                 } else {
-                    Copy-Item -Path $Match.LocalPath -Destination $StagingPath -ToSession $Session -Force
-                    Invoke-Command -Session $Session -ArgumentList $StagingPath -ScriptBlock $PlatformBlock
+                    Copy-Item -Path $Match.LocalPath -Destination $StagingPath -ToSession $Session -Force -ErrorAction Stop
+                    Invoke-Command -Session $Session -ArgumentList $StagingPath -ScriptBlock $PlatformBlock -ErrorAction Stop
                 }
-                $PlatformWasUpdated = $true
+
+                if ($PlatResult.Ok) {
+                    $PlatformWasUpdated = $true
+                } else {
+                    $StepErrors.Add("Platform update failed: $($PlatResult.Error)")
+                }
             }
 
             $ServiceBlock = {
-                $Svc = Get-Service WinDefend -ErrorAction SilentlyContinue
-                if ($Svc -and $Svc.Status -ne 'Running') {
-                    Set-Service -Name WinDefend -StartupType Automatic
-                    Start-Service -Name WinDefend -ErrorAction SilentlyContinue
+                $SvcErrors = @()
+                try {
+                    $Svc = Get-Service WinDefend -ErrorAction Stop
+                    if ($Svc.Status -ne 'Running') {
+                        try {
+                            Set-Service -Name WinDefend -StartupType Automatic -ErrorAction Stop
+                        } catch {
+                            $SvcErrors += "Set-Service WinDefend failed: $($_.Exception.Message)"
+                        }
+                        try {
+                            Start-Service -Name WinDefend -ErrorAction Stop
+                        } catch {
+                            $SvcErrors += "Start-Service WinDefend failed: $($_.Exception.Message)"
+                        }
+                    }
+                } catch {
+                    $SvcErrors += "Get-Service WinDefend failed: $($_.Exception.Message)"
                 }
-                Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue
+
+                try {
+                    Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction Stop
+                } catch {
+                    $SvcErrors += "Set-MpPreference (RealtimeMonitoring) failed: $($_.Exception.Message)"
+                }
+                return $SvcErrors
             }
 
-            if ($IsLocal) {
+            $SvcErrors = if ($IsLocal) {
                 & $ServiceBlock
             } else {
-                Invoke-Command -Session $Session -ScriptBlock $ServiceBlock
+                Invoke-Command -Session $Session -ScriptBlock $ServiceBlock -ErrorAction Stop
             }
+            foreach ($err in @($SvcErrors)) { if ($err) { $StepErrors.Add($err) } }
 
             $SignatureBlock = {
                 param($Path)
                 try {
-                    Set-MpPreference -SignatureDefinitionUpdateFileSharesSources $Path
+                    Set-MpPreference -SignatureDefinitionUpdateFileSharesSources $Path -ErrorAction Stop
                     Update-MpSignature -UpdateSource FileShares -ErrorAction Stop
-                } catch { }
+                    return $null
+                } catch {
+                    return "Signature update failed: $($_.Exception.Message)"
+                }
             }
 
             $UpdatePath = if ($IsLocal) { $DefenderUpdatesPath } else { $UncPath }
-            if ($IsLocal) {
+            $SigErr = if ($IsLocal) {
                 & $SignatureBlock -Path $UpdatePath
             } else {
-                Invoke-Command -Session $Session -ArgumentList $UpdatePath -ScriptBlock $SignatureBlock
+                Invoke-Command -Session $Session -ArgumentList $UpdatePath -ScriptBlock $SignatureBlock -ErrorAction Stop
             }
+            if ($SigErr) { $StepErrors.Add($SigErr) }
 
             $ReportBlock = {
                 $Retry = 0
@@ -580,9 +621,15 @@ function Install-DefenderUpdates {
                 }
             }
 
-            $FinalReport = if ($IsLocal) { & $ReportBlock } else { Invoke-Command -Session $Session -ScriptBlock $ReportBlock }
+            $FinalReport = if ($IsLocal) { & $ReportBlock } else { Invoke-Command -Session $Session -ScriptBlock $ReportBlock -ErrorAction SilentlyContinue }
 
-            if ($FinalReport) {
+            if ($StepErrors.Count -gt 0) {
+                Write-Host "`t[Failure] ($($StepErrors -join ' | '))" -ForegroundColor Red
+                if ($FinalReport) {
+                    Write-Host "`t[Info] (Current Engine: $($FinalReport.AMEngineVersion)`t`tSignatures: $($FinalReport.AntivirusSignatureVersion))" -ForegroundColor Gray
+                }
+            }
+            elseif ($FinalReport) {
                 $EngineOut = if ($RemoteStatus.EngineVer -ne $FinalReport.AMEngineVersion) { "$($RemoteStatus.EngineVer) -> $($FinalReport.AMEngineVersion)" } else { "$($FinalReport.AMEngineVersion) (Current)" }
                 $SigOut    = if ($RemoteStatus.SignatureVer -ne $FinalReport.AntivirusSignatureVersion) { "$($RemoteStatus.SignatureVer) -> $($FinalReport.AntivirusSignatureVersion)" } else { "$($FinalReport.AntivirusSignatureVersion) (Current)" }
                 Write-Host "`t[Report] (Engine: $EngineOut`t`tSignatures: $SigOut)" -ForegroundColor Green
@@ -590,7 +637,7 @@ function Install-DefenderUpdates {
                     Write-Host "`t[Success] (Platform updated to $($Match.Version). REBOOT REQUIRED to complete.)" -ForegroundColor Yellow
                 }
             } else {
-                Write-Host "`t[Success] (Defender updated, but WMI is unresponsive. Reboot recommended.)" -ForegroundColor Yellow
+                Write-Host "`t[Failure] (Defender status could not be verified after update; WMI/MpCmdRun unresponsive.)" -ForegroundColor Red
             }
         } catch {
             Write-Host "`t[Failure] ($($_.Exception.Message))" -ForegroundColor Red
