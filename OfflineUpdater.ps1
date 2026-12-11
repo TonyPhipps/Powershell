@@ -594,9 +594,11 @@ function Install-DefenderUpdates {
             }
             $Match = if ($RepoManifest.ContainsKey($RemoteStatus.ArchKey)) { $RepoManifest[$RemoteStatus.ArchKey] } else { $null }
             $PlatformWasUpdated = $false
+            $PlatformAttempted = $false
             $VerifiedPlatformVer = $RemoteStatus.PlatformVer
 
             if ($Match -and ($RemoteStatus.PlatformVer -lt $Match.Version)) {
+                $PlatformAttempted = $true
                 Write-Host "`tUpdating Platform: $($RemoteStatus.PlatformVer) -> $($Match.Version)" -ForegroundColor Cyan
                 $StagingPath = "C:\Windows\Temp\$($Match.FileName)"
 
@@ -646,7 +648,6 @@ function Install-DefenderUpdates {
                 }
 
                 if ($PlatResult -and $PlatResult.Ok) {
-                    $PlatformWasUpdated = $true
                     if ($PlatResult.NonZeroNote) {
                         $StepWarnings.Add($PlatResult.NonZeroNote)
                     }
@@ -697,19 +698,22 @@ function Install-DefenderUpdates {
                 try {
                     Set-MpPreference -SignatureDefinitionUpdateFileSharesSources $Path -ErrorAction Stop
                     Update-MpSignature -UpdateSource FileShares -ErrorAction Stop
-                    return $null
+                    return @{ Status = "Ok"; Message = $null }
                 } catch {
-                    return "Signature update failed: $($_.Exception.Message)"
+                    $ErrMsg = $_.Exception.Message
+                    if ($ErrMsg -match "completed with errors") {
+                        return @{ Status = "Partial"; Message = "Defender reported partial/non-blocking errors during signature check ($ErrMsg)." }
+                    }
+                    return @{ Status = "Error"; Message = "Signature update failed: $ErrMsg" }
                 }
             }
 
             $UpdatePath = if ($IsLocal) { $DefenderUpdatesPath } else { $UncPath }
-            $SigErr = if ($IsLocal) {
+            $SigResult = if ($IsLocal) {
                 & $SignatureBlock -Path $UpdatePath
             } else {
                 Invoke-Command -Session $Session -ArgumentList $UpdatePath -ScriptBlock $SignatureBlock -ErrorAction Stop
             }
-            if ($SigErr) { $StepWarnings.Add([string]$SigErr) }
 
             $ReportBlock = {
                 param($PlatStateText, $RebootStateText)
@@ -758,14 +762,14 @@ function Install-DefenderUpdates {
                 $FinalPlatVer = $VerifiedPlatformVer
             }
 
-            $PlatformSucceeded = ($FinalPlatVer -gt $RemoteStatus.PlatformVer) -or ($Match -and $FinalPlatVer -ge $Match.Version -and $FinalPlatVer -gt [version]"0.0.0.0")
+            $PlatformSucceeded = $PlatformAttempted -and ($FinalPlatVer -gt $RemoteStatus.PlatformVer)
             $SigSucceeded = ($FinalReport -and $FinalReport.AntivirusSignatureVersion -and ($FinalReport.AntivirusSignatureVersion -ne $RemoteStatus.SignatureVer) -and ($FinalReport.AntivirusSignatureVersion -ne "Service Unavailable"))
             $EngineSucceeded = ($FinalReport -and $FinalReport.AMEngineVersion -and ($FinalReport.AMEngineVersion -ne $RemoteStatus.EngineVer) -and ($FinalReport.AMEngineVersion -ne "Service Unavailable"))
             $ActuallyNeedsReboot = ($FinalReport -and $FinalReport.NeedsReboot)
 
             if ($PlatformSucceeded) {
                 $PlatformWasUpdated = $true
-                # Clear hard platform failure if actual platform version advanced/matched target
+                # Clear hard platform failure if actual platform version advanced
                 $StepErrors = [System.Collections.Generic.List[string]]@(@($StepErrors) | Where-Object { $_ -notmatch "^Platform update failed:" })
             }
 
