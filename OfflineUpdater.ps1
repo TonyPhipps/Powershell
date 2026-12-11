@@ -449,7 +449,7 @@ function Install-DefenderUpdates {
     Write-Host "--- Deploying Defender Platform & Signatures ---" -ForegroundColor Gray
     $RepoManifest = @{}
     $PlatformFiles = if (Test-Path -Path $DefenderUpdatesPath) {
-        Get-ChildItem -Path $DefenderUpdatesPath -Filter "updateplatform*.exe" -ErrorAction SilentlyContinue
+        @(Get-ChildItem -Path $DefenderUpdatesPath -Filter "updateplatform*.exe" -ErrorAction SilentlyContinue)
     } else {
         @()
     }
@@ -468,31 +468,88 @@ function Install-DefenderUpdates {
     }
 
     # Only provision SMB share architecture if non-local network routes exist in targets
-    $HasRemoteTargets = $TargetEndpoints | Where-Object { $_ -ne $env:COMPUTERNAME -and $_ -ne "localhost" -and $_ -ne "127.0.0.1" }
-    if ($HasRemoteTargets -and (Test-Path -Path $DefenderUpdatesPath) -and -not (Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue)) {
+    $HasRemoteTargets = @($TargetEndpoints | Where-Object { $_ -ne $env:COMPUTERNAME -and $_ -ne "localhost" -and $_ -ne "127.0.0.1" })
+    if (($HasRemoteTargets.Count -gt 0) -and (Test-Path -Path $DefenderUpdatesPath) -and -not (Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue)) {
         New-SmbShare -Name $ShareName -Path $DefenderUpdatesPath -ReadAccess "Domain Computers", "Authenticated Users" -FullAccess "Administrators" | Out-Null
     }
     $UncPath = "\\$($env:COMPUTERNAME)\$ShareName"
-    foreach ($Computer in $TargetEndpoints) {
+
+    $PlatformStateCode = {
+        $MaxVer = [version]"0.0.0.0"
+        $PlatRoot = Join-Path $env:ProgramData "Microsoft\Windows Defender\Platform"
+        if (Test-Path -Path $PlatRoot) {
+            $PlatDirs = @(Get-ChildItem -Path $PlatRoot -Directory -ErrorAction SilentlyContinue)
+            foreach ($Dir in $PlatDirs) {
+                $v = $null
+                if ($Dir -and [version]::TryParse($Dir.Name, [ref]$v) -and $v -gt $MaxVer) {
+                    $MaxVer = $v
+                }
+            }
+        }
+        $RegPath = "HKLM:\SOFTWARE\Microsoft\Windows Defender"
+        $RegPlat = Get-ItemProperty -Path $RegPath -Name "ProductAppDataPath" -ErrorAction SilentlyContinue
+        if ($RegPlat -and ($RegPlat.PSObject.Properties.Name -contains "ProductAppDataPath") -and ($RegPlat.ProductAppDataPath -match 'Platform\\([\d\.]+)')) {
+            $rv = $null
+            if ([version]::TryParse($Matches[1], [ref]$rv) -and $rv -gt $MaxVer) {
+                $MaxVer = $rv
+            }
+        }
+        $MpStat = Get-MpComputerStatus -ErrorAction SilentlyContinue
+        if ($MpStat -and $MpStat.AMProductVersion) {
+            $mv = $null
+            if ([version]::TryParse($MpStat.AMProductVersion, [ref]$mv) -and $mv -gt $MaxVer) {
+                $MaxVer = $mv
+            }
+        }
+        return $MaxVer
+    }.ToString()
+
+    $RebootStateCode = {
+        $Triggers = @()
+        if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") {
+            $Triggers += "Component Based Servicing"
+        }
+        if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") {
+            $Triggers += "Windows Update Agent"
+        }
+        $DefReg = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows Defender" -Name "RebootRequired" -ErrorAction SilentlyContinue
+        if ($DefReg -and ($DefReg.PSObject.Properties.Name -contains "RebootRequired") -and $DefReg.RebootRequired) {
+            $Triggers += "Windows Defender"
+        }
+        $Rename = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name PendingFileRenameOperations -ErrorAction SilentlyContinue
+        if ($Rename -and ($Rename.PSObject.Properties.Name -contains "PendingFileRenameOperations") -and $Rename.PendingFileRenameOperations) {
+            $Triggers += "Pending File Rename"
+        }
+        return [PSCustomObject]@{
+            NeedsReboot = ($Triggers.Count -gt 0)
+            Trigger     = ($Triggers -join ", ")
+        }
+    }.ToString()
+
+    foreach ($Computer in @($TargetEndpoints)) {
         Write-Host "Checking Defender Status for $($Computer)... " -ForegroundColor Gray
         $Session = $null
         $IsLocal = ($Computer -eq $env:COMPUTERNAME -or $Computer -eq "localhost" -or $Computer -eq "127.0.0.1")
         $StepErrors = [System.Collections.Generic.List[string]]::new()
+        $StepWarnings = [System.Collections.Generic.List[string]]::new()
         try {
             if (-not $IsLocal) {
                 $Session = New-PSSession -ComputerName $Computer -ErrorAction Stop
             }
-            
+
             $StatusBlock = {
-                param($TargetComputer, $LocalFlag)
+                param($TargetComputer, $LocalFlag, $PlatStateText)
+                $PlatStateScript = [scriptblock]::Create($PlatStateText)
                 $OSArch = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).OSArchitecture
                 $ArchKey = if ($OSArch -match "64-bit") { "x64" } elseif ($OSArch -match "arm") { "arm64" } else { "x86" }
-                $ActiveAV = Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | 
-                            Where-Object { $_.productState -in 262144, 266240, 393216, 397312 }
-                if ($ActiveAV -and ($ActiveAV | Where-Object { $_.displayName -notmatch "Windows Defender" })) {
-                    $ThirdParty = ($ActiveAV | Where-Object { $_.displayName -notmatch "Windows Defender" } | Select-Object -First 1).displayName
+                $ActiveAV = @(Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue |
+                            Where-Object { $_.productState -in 262144, 266240, 393216, 397312 })
+                $ThirdPartyList = @($ActiveAV | Where-Object { $_.displayName -notmatch "Windows Defender" })
+                if ($ThirdPartyList.Count -gt 0) {
+                    $ThirdParty = ($ThirdPartyList | Select-Object -First 1).displayName
                     return @{ Skip = $true; Reason = "Third-party AV ($ThirdParty) active."; ArchKey = $ArchKey }
                 }
+                $DetectedPlat = & $PlatStateScript
                 try {
                     $Status = if ($LocalFlag) {
                         Get-MpComputerStatus -ErrorAction Stop
@@ -501,6 +558,7 @@ function Install-DefenderUpdates {
                     }
                     $PlatVer = [version]"0.0.0.0"
                     if ($Status.AMProductVersion) { [version]::TryParse($Status.AMProductVersion, [ref]$PlatVer) | Out-Null }
+                    if ($DetectedPlat -gt $PlatVer) { $PlatVer = $DetectedPlat }
                     return @{
                         Skip         = $false
                         PlatformVer  = $PlatVer
@@ -510,21 +568,16 @@ function Install-DefenderUpdates {
                     }
                 } catch {
                     $RegPath = "HKLM:\SOFTWARE\Microsoft\Windows Defender"
-                    $RegPlat = Get-ItemProperty -Path $RegPath -Name "ProductAppDataPath" -ErrorAction SilentlyContinue
-                    $CurrentPlat = [version]"0.0.0.0"
-                    if ($RegPlat -and ($RegPlat.PSObject.Properties.Name -contains "ProductAppDataPath") -and ($RegPlat.ProductAppDataPath -match 'Platform\\([\d\.]+)')) {
-                        [version]::TryParse($Matches[1], [ref]$CurrentPlat) | Out-Null
-                    }
                     $SigReg = Get-ItemProperty -Path "$RegPath\Signature Updates" -Name "ASSignatureVersion" -ErrorAction SilentlyContinue
                     $SigVer = if ($SigReg -and ($SigReg.PSObject.Properties.Name -contains "ASSignatureVersion") -and $SigReg.ASSignatureVersion) { [string]$SigReg.ASSignatureVersion } else { "None" }
-                    return @{ 
-                        Skip = $false; PlatformVer = $CurrentPlat; 
-                        EngineVer = "Stopped"; SignatureVer = $SigVer; ArchKey = $ArchKey 
+                    return @{
+                        Skip = $false; PlatformVer = $DetectedPlat;
+                        EngineVer = "Stopped"; SignatureVer = $SigVer; ArchKey = $ArchKey
                     }
                 }
             }
 
-            $StatusJobResult = Invoke-TimedJob -ScriptBlock $StatusBlock -ArgumentList $Computer, $IsLocal -TimeoutSeconds $StatusTimeout -Activity "Checking Defender Status on $Computer"
+            $StatusJobResult = Invoke-TimedJob -ScriptBlock $StatusBlock -ArgumentList $Computer, $IsLocal, $PlatformStateCode -TimeoutSeconds $StatusTimeout -Activity "Checking Defender Status on $Computer"
             if ($StatusJobResult.TimedOut) {
                 Write-Host "`t[Timeout] (Defender status check hung past ${StatusTimeout}s on $Computer - bypassed) [$($StatusJobResult.Duration)]" -ForegroundColor Yellow
                 continue
@@ -541,37 +594,62 @@ function Install-DefenderUpdates {
             }
             $Match = if ($RepoManifest.ContainsKey($RemoteStatus.ArchKey)) { $RepoManifest[$RemoteStatus.ArchKey] } else { $null }
             $PlatformWasUpdated = $false
+            $VerifiedPlatformVer = $RemoteStatus.PlatformVer
+
             if ($Match -and ($RemoteStatus.PlatformVer -lt $Match.Version)) {
                 Write-Host "`tUpdating Platform: $($RemoteStatus.PlatformVer) -> $($Match.Version)" -ForegroundColor Cyan
                 $StagingPath = "C:\Windows\Temp\$($Match.FileName)"
-                
+
                 $PlatformBlock = {
-                    param($InstallerPath)
+                    param($InstallerPath, $ExpectedVersion, $PlatStateText)
+                    $PlatStateScript = [scriptblock]::Create($PlatStateText)
+                    $ExitCode = $null
+                    $CaughtErr = $null
                     try {
                         $Proc = Start-Process -FilePath $InstallerPath -ArgumentList "/quiet", "/norestart" -Wait -PassThru -ErrorAction Stop
-                        if ($Proc.ExitCode -ne 0 -and $Proc.ExitCode -ne 3010) {
-                            return @{ Ok = $false; Error = "Platform installer exited with code $($Proc.ExitCode)" }
-                        }
-                        return @{ Ok = $true; RebootNeeded = ($Proc.ExitCode -eq 3010) }
+                        $ExitCode = $Proc.ExitCode
                     }
                     catch {
-                        return @{ Ok = $false; Error = $_.Exception.Message }
+                        $CaughtErr = $_.Exception.Message
                     }
                     finally {
                         Remove-Item -Path $InstallerPath -Force -ErrorAction SilentlyContinue
                     }
+
+                    Start-Sleep -Seconds 2
+                    $PostPlatVer = & $PlatStateScript
+                    $InstalledTargetOrHigher = ($PostPlatVer -ge $ExpectedVersion) -and ($PostPlatVer -gt [version]"0.0.0.0")
+
+                    if ($ExitCode -eq 0 -or $ExitCode -eq 3010 -or $InstalledTargetOrHigher) {
+                        return @{
+                            Ok            = $true
+                            ExitCode      = $ExitCode
+                            PlatformVer   = $PostPlatVer
+                            NonZeroNote   = if ($null -ne $ExitCode -and $ExitCode -ne 0 -and $ExitCode -ne 3010) { "Installer returned code $ExitCode, but platform version $PostPlatVer is present." } else { $null }
+                        }
+                    }
+
+                    $Detail = if ($CaughtErr) { $CaughtErr } else { "Platform installer exited with code $ExitCode" }
+                    return @{ Ok = $false; Error = $Detail; PlatformVer = $PostPlatVer }
                 }
 
                 $PlatResult = if ($IsLocal) {
                     Copy-Item -Path $Match.LocalPath -Destination $StagingPath -Force -ErrorAction Stop
-                    & $PlatformBlock -InstallerPath $StagingPath
+                    & $PlatformBlock -InstallerPath $StagingPath -ExpectedVersion $Match.Version -PlatStateText $PlatformStateCode
                 } else {
                     Copy-Item -Path $Match.LocalPath -Destination $StagingPath -ToSession $Session -Force -ErrorAction Stop
-                    Invoke-Command -Session $Session -ArgumentList $StagingPath -ScriptBlock $PlatformBlock -ErrorAction Stop
+                    Invoke-Command -Session $Session -ArgumentList $StagingPath, $Match.Version, $PlatformStateCode -ScriptBlock $PlatformBlock -ErrorAction Stop
+                }
+
+                if ($PlatResult -and $PlatResult.PlatformVer) {
+                    $VerifiedPlatformVer = $PlatResult.PlatformVer
                 }
 
                 if ($PlatResult -and $PlatResult.Ok) {
                     $PlatformWasUpdated = $true
+                    if ($PlatResult.NonZeroNote) {
+                        $StepWarnings.Add($PlatResult.NonZeroNote)
+                    }
                 } elseif ($PlatResult -and $PlatResult.Error) {
                     $StepErrors.Add("Platform update failed: $($PlatResult.Error)")
                 } else {
@@ -580,39 +658,39 @@ function Install-DefenderUpdates {
             }
 
             $ServiceBlock = {
-                $SvcErrors = @()
+                $SvcWarns = @()
                 try {
                     $Svc = Get-Service WinDefend -ErrorAction Stop
                     if ($Svc.Status -ne 'Running') {
                         try {
                             Set-Service -Name WinDefend -StartupType Automatic -ErrorAction Stop
                         } catch {
-                            $SvcErrors += "Set-Service WinDefend failed: $($_.Exception.Message)"
+                            $SvcWarns += "Set-Service WinDefend skipped/restricted: $($_.Exception.Message)"
                         }
                         try {
                             Start-Service -Name WinDefend -ErrorAction Stop
                         } catch {
-                            $SvcErrors += "Start-Service WinDefend failed: $($_.Exception.Message)"
+                            $SvcWarns += "Start-Service WinDefend skipped/restricted: $($_.Exception.Message)"
                         }
                     }
                 } catch {
-                    $SvcErrors += "Get-Service WinDefend failed: $($_.Exception.Message)"
+                    $SvcWarns += "Get-Service WinDefend check note: $($_.Exception.Message)"
                 }
 
                 try {
                     Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction Stop
                 } catch {
-                    $SvcErrors += "Set-MpPreference (RealtimeMonitoring) failed: $($_.Exception.Message)"
+                    $SvcWarns += "Set-MpPreference (RealtimeMonitoring) note: $($_.Exception.Message)"
                 }
-                return @($SvcErrors)
+                return @($SvcWarns)
             }
 
-            $SvcErrors = if ($IsLocal) {
+            $SvcWarns = @(if ($IsLocal) {
                 & $ServiceBlock
             } else {
                 Invoke-Command -Session $Session -ScriptBlock $ServiceBlock -ErrorAction Stop
-            }
-            foreach ($err in @($SvcErrors)) { if ($err) { $StepErrors.Add([string]$err) } }
+            })
+            foreach ($w in @($SvcWarns)) { if ($w) { $StepWarnings.Add([string]$w) } }
 
             $SignatureBlock = {
                 param($Path)
@@ -631,35 +709,88 @@ function Install-DefenderUpdates {
             } else {
                 Invoke-Command -Session $Session -ArgumentList $UpdatePath -ScriptBlock $SignatureBlock -ErrorAction Stop
             }
-            if ($SigErr) { $StepErrors.Add([string]$SigErr) }
+            if ($SigErr) { $StepWarnings.Add([string]$SigErr) }
 
             $ReportBlock = {
+                param($PlatStateText, $RebootStateText)
+                $PlatStateScript = [scriptblock]::Create($PlatStateText)
+                $RebootStateScript = [scriptblock]::Create($RebootStateText)
+                $RebootInfo = & $RebootStateScript
                 $Retry = 0
                 while ($Retry -lt 5) {
                     $Stat = Get-MpComputerStatus -ErrorAction SilentlyContinue
-                    if ($Stat) { return $Stat | Select-Object AMEngineVersion, AntivirusSignatureVersion }
+                    if ($Stat) {
+                        $PlatVer = & $PlatStateScript
+                        return [PSCustomObject]@{
+                            AMProductVersion          = [string]$PlatVer
+                            AMEngineVersion           = [string]$Stat.AMEngineVersion
+                            AntivirusSignatureVersion = [string]$Stat.AntivirusSignatureVersion
+                            NeedsReboot               = [bool]$RebootInfo.NeedsReboot
+                            RebootTrigger             = [string]$RebootInfo.Trigger
+                        }
+                    }
                     Start-Sleep -Seconds 2
                     $Retry++
+                }
+                $FallbackPlat = & $PlatStateScript
+                if ($FallbackPlat -gt [version]"0.0.0.0") {
+                    return [PSCustomObject]@{
+                        AMProductVersion          = [string]$FallbackPlat
+                        AMEngineVersion           = "Service Unavailable"
+                        AntivirusSignatureVersion = "Service Unavailable"
+                        NeedsReboot               = [bool]$RebootInfo.NeedsReboot
+                        RebootTrigger             = [string]$RebootInfo.Trigger
+                    }
                 }
                 return $null
             }
 
-            $FinalReport = if ($IsLocal) { & $ReportBlock } else { Invoke-Command -Session $Session -ScriptBlock $ReportBlock -ErrorAction SilentlyContinue }
+            $FinalReport = if ($IsLocal) {
+                & $ReportBlock -PlatStateText $PlatformStateCode -RebootStateText $RebootStateCode
+            } else {
+                Invoke-Command -Session $Session -ArgumentList $PlatformStateCode, $RebootStateCode -ScriptBlock $ReportBlock -ErrorAction SilentlyContinue
+            }
+
+            $FinalPlatVer = [version]"0.0.0.0"
+            if ($FinalReport -and $FinalReport.AMProductVersion) {
+                [version]::TryParse($FinalReport.AMProductVersion, [ref]$FinalPlatVer) | Out-Null
+            } elseif ($VerifiedPlatformVer -gt [version]"0.0.0.0") {
+                $FinalPlatVer = $VerifiedPlatformVer
+            }
+
+            $PlatformSucceeded = ($FinalPlatVer -gt $RemoteStatus.PlatformVer) -or ($Match -and $FinalPlatVer -ge $Match.Version -and $FinalPlatVer -gt [version]"0.0.0.0")
+            $SigSucceeded = ($FinalReport -and $FinalReport.AntivirusSignatureVersion -and ($FinalReport.AntivirusSignatureVersion -ne $RemoteStatus.SignatureVer) -and ($FinalReport.AntivirusSignatureVersion -ne "Service Unavailable"))
+            $EngineSucceeded = ($FinalReport -and $FinalReport.AMEngineVersion -and ($FinalReport.AMEngineVersion -ne $RemoteStatus.EngineVer) -and ($FinalReport.AMEngineVersion -ne "Service Unavailable"))
+            $ActuallyNeedsReboot = ($FinalReport -and $FinalReport.NeedsReboot)
+
+            if ($PlatformSucceeded) {
+                $PlatformWasUpdated = $true
+                # Clear hard platform failure if actual platform version advanced/matched target
+                $StepErrors = [System.Collections.Generic.List[string]]@(@($StepErrors) | Where-Object { $_ -notmatch "^Platform update failed:" })
+            }
 
             if ($StepErrors.Count -gt 0) {
                 Write-Host "`t[Failure] ($($StepErrors -join ' | '))" -ForegroundColor Red
                 if ($FinalReport) {
-                    Write-Host "`t[Info] (Current Engine: $($FinalReport.AMEngineVersion)`t`tSignatures: $($FinalReport.AntivirusSignatureVersion))" -ForegroundColor Gray
+                    Write-Host "`t[Info] (Platform: $FinalPlatVer`tEngine: $($FinalReport.AMEngineVersion)`tSignatures: $($FinalReport.AntivirusSignatureVersion))" -ForegroundColor Gray
                 }
             }
             elseif ($FinalReport) {
                 $FinalEngine = [string]$FinalReport.AMEngineVersion
                 $FinalSig    = [string]$FinalReport.AntivirusSignatureVersion
-                $EngineOut = if ($RemoteStatus.EngineVer -ne $FinalEngine) { "$($RemoteStatus.EngineVer) -> $FinalEngine" } else { "$FinalEngine (Current)" }
-                $SigOut    = if ($RemoteStatus.SignatureVer -ne $FinalSig) { "$($RemoteStatus.SignatureVer) -> $FinalSig" } else { "$FinalSig (Current)" }
-                Write-Host "`t[Report] (Engine: $EngineOut`t`tSignatures: $SigOut)" -ForegroundColor Green
+                $PlatOut     = if ($RemoteStatus.PlatformVer -ne $FinalPlatVer) { "$($RemoteStatus.PlatformVer) -> $FinalPlatVer" } else { "$FinalPlatVer (Current)" }
+                $EngineOut   = if ($EngineSucceeded) { "$($RemoteStatus.EngineVer) -> $FinalEngine" } else { "$FinalEngine (Current)" }
+                $SigOut      = if ($SigSucceeded) { "$($RemoteStatus.SignatureVer) -> $FinalSig" } else { "$FinalSig (Current)" }
+                Write-Host "`t[Report] (Platform: $PlatOut`tEngine: $EngineOut`tSignatures: $SigOut)" -ForegroundColor Green
                 if ($PlatformWasUpdated) {
-                    Write-Host "`t[Success] (Platform updated to $($Match.Version). REBOOT REQUIRED to complete.)" -ForegroundColor Yellow
+                    Write-Host "`t[Success] (Platform updated to $FinalPlatVer.)" -ForegroundColor Green
+                }
+                if ($ActuallyNeedsReboot) {
+                    $TriggerMsg = if ($FinalReport.RebootTrigger) { " ($($FinalReport.RebootTrigger))" } else { "" }
+                    Write-Host "`t[Reboot Required]$TriggerMsg" -ForegroundColor Yellow
+                }
+                if ($StepWarnings.Count -gt 0) {
+                    Write-Host "`t[Note] ($($StepWarnings -join ' | '))" -ForegroundColor DarkYellow
                 }
             } else {
                 Write-Host "`t[Failure] (Defender status could not be verified after update; WMI/MpCmdRun unresponsive.)" -ForegroundColor Red
