@@ -448,19 +448,28 @@ function Install-DefenderUpdates {
 
     Write-Host "--- Deploying Defender Platform & Signatures ---" -ForegroundColor Gray
     $RepoManifest = @{}
-    $PlatformFiles = Get-ChildItem -Path $DefenderUpdatesPath -Filter "updateplatform*.exe"
-    foreach ($File in $PlatformFiles) {
+    $PlatformFiles = if (Test-Path -Path $DefenderUpdatesPath) {
+        Get-ChildItem -Path $DefenderUpdatesPath -Filter "updateplatform*.exe" -ErrorAction SilentlyContinue
+    } else {
+        @()
+    }
+    foreach ($File in @($PlatformFiles)) {
+        if (-not $File) { continue }
         $Arch = if ($File.Name -match "amd64") { "x64" } elseif ($File.Name -match "x86") { "x86" } else { "arm64" }
+        $ParsedVer = $null
+        if ($File.VersionInfo -and $File.VersionInfo.FileVersion) {
+            [version]::TryParse(($File.VersionInfo.FileVersion -split '\s+')[0], [ref]$ParsedVer) | Out-Null
+        }
         $RepoManifest[$Arch] = @{
             LocalPath = $File.FullName
             FileName  = $File.Name
-            Version   = [version]$File.VersionInfo.FileVersion
+            Version   = if ($ParsedVer) { $ParsedVer } else { [version]"0.0.0.0" }
         }
     }
 
     # Only provision SMB share architecture if non-local network routes exist in targets
     $HasRemoteTargets = $TargetEndpoints | Where-Object { $_ -ne $env:COMPUTERNAME -and $_ -ne "localhost" -and $_ -ne "127.0.0.1" }
-    if ($HasRemoteTargets -and -not (Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue)) {
+    if ($HasRemoteTargets -and (Test-Path -Path $DefenderUpdatesPath) -and -not (Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue)) {
         New-SmbShare -Name $ShareName -Path $DefenderUpdatesPath -ReadAccess "Domain Computers", "Authenticated Users" -FullAccess "Administrators" | Out-Null
     }
     $UncPath = "\\$($env:COMPUTERNAME)\$ShareName"
@@ -476,12 +485,13 @@ function Install-DefenderUpdates {
             
             $StatusBlock = {
                 param($TargetComputer, $LocalFlag)
-                $OSArch = (Get-CimInstance Win32_OperatingSystem).OSArchitecture
+                $OSArch = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).OSArchitecture
                 $ArchKey = if ($OSArch -match "64-bit") { "x64" } elseif ($OSArch -match "arm") { "arm64" } else { "x86" }
                 $ActiveAV = Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | 
                             Where-Object { $_.productState -in 262144, 266240, 393216, 397312 }
-                if ($ActiveAV -and $ActiveAV.displayName -notmatch "Windows Defender") {
-                    return @{ Skip = $true; Reason = "Third-party AV ($($ActiveAV.displayName)) active."; ArchKey = $ArchKey }
+                if ($ActiveAV -and ($ActiveAV | Where-Object { $_.displayName -notmatch "Windows Defender" })) {
+                    $ThirdParty = ($ActiveAV | Where-Object { $_.displayName -notmatch "Windows Defender" } | Select-Object -First 1).displayName
+                    return @{ Skip = $true; Reason = "Third-party AV ($ThirdParty) active."; ArchKey = $ArchKey }
                 }
                 try {
                     $Status = if ($LocalFlag) {
@@ -489,21 +499,27 @@ function Install-DefenderUpdates {
                     } else {
                         Invoke-Command -ComputerName $TargetComputer -ScriptBlock { Get-MpComputerStatus -ErrorAction Stop } -ErrorAction Stop
                     }
+                    $PlatVer = [version]"0.0.0.0"
+                    if ($Status.AMProductVersion) { [version]::TryParse($Status.AMProductVersion, [ref]$PlatVer) | Out-Null }
                     return @{
                         Skip         = $false
-                        PlatformVer  = [version]$Status.AMProductVersion
-                        EngineVer    = $Status.AMEngineVersion
-                        SignatureVer = $Status.AntivirusSignatureVersion
+                        PlatformVer  = $PlatVer
+                        EngineVer    = [string]$Status.AMEngineVersion
+                        SignatureVer = [string]$Status.AntivirusSignatureVersion
                         ArchKey      = $ArchKey
                     }
                 } catch {
                     $RegPath = "HKLM:\SOFTWARE\Microsoft\Windows Defender"
                     $RegPlat = Get-ItemProperty -Path $RegPath -Name "ProductAppDataPath" -ErrorAction SilentlyContinue
-                    $CurrentPlat = if ($RegPlat.ProductAppDataPath -match 'Platform\\([\d\.]+)') { [version]$Matches[1] } else { [version]"0.0.0.0" }
-                    $SigVer = (Get-ItemProperty -Path "$RegPath\Signature Updates" -Name "ASSignatureVersion" -ErrorAction SilentlyContinue).ASSignatureVersion
+                    $CurrentPlat = [version]"0.0.0.0"
+                    if ($RegPlat -and ($RegPlat.PSObject.Properties.Name -contains "ProductAppDataPath") -and ($RegPlat.ProductAppDataPath -match 'Platform\\([\d\.]+)')) {
+                        [version]::TryParse($Matches[1], [ref]$CurrentPlat) | Out-Null
+                    }
+                    $SigReg = Get-ItemProperty -Path "$RegPath\Signature Updates" -Name "ASSignatureVersion" -ErrorAction SilentlyContinue
+                    $SigVer = if ($SigReg -and ($SigReg.PSObject.Properties.Name -contains "ASSignatureVersion") -and $SigReg.ASSignatureVersion) { [string]$SigReg.ASSignatureVersion } else { "None" }
                     return @{ 
                         Skip = $false; PlatformVer = $CurrentPlat; 
-                        EngineVer = "Stopped"; SignatureVer = if ($SigVer) { $SigVer } else { "None" }; ArchKey = $ArchKey 
+                        EngineVer = "Stopped"; SignatureVer = $SigVer; ArchKey = $ArchKey 
                     }
                 }
             }
@@ -514,12 +530,16 @@ function Install-DefenderUpdates {
                 continue
             }
             $RemoteStatus = $StatusJobResult.Output
+            if (-not $RemoteStatus) {
+                Write-Host "`t[Failure] (No status object returned from $Computer)" -ForegroundColor Red
+                continue
+            }
 
             if ($RemoteStatus.Skip) {
                 Write-Host "`t[SKIP] ($($RemoteStatus.Reason))" -ForegroundColor Yellow
                 continue
             }
-            $Match = $RepoManifest[$RemoteStatus.ArchKey]
+            $Match = if ($RepoManifest.ContainsKey($RemoteStatus.ArchKey)) { $RepoManifest[$RemoteStatus.ArchKey] } else { $null }
             $PlatformWasUpdated = $false
             if ($Match -and ($RemoteStatus.PlatformVer -lt $Match.Version)) {
                 Write-Host "`tUpdating Platform: $($RemoteStatus.PlatformVer) -> $($Match.Version)" -ForegroundColor Cyan
@@ -550,10 +570,12 @@ function Install-DefenderUpdates {
                     Invoke-Command -Session $Session -ArgumentList $StagingPath -ScriptBlock $PlatformBlock -ErrorAction Stop
                 }
 
-                if ($PlatResult.Ok) {
+                if ($PlatResult -and $PlatResult.Ok) {
                     $PlatformWasUpdated = $true
-                } else {
+                } elseif ($PlatResult -and $PlatResult.Error) {
                     $StepErrors.Add("Platform update failed: $($PlatResult.Error)")
+                } else {
+                    $StepErrors.Add("Platform update failed: Unexpected null result from installer.")
                 }
             }
 
@@ -582,7 +604,7 @@ function Install-DefenderUpdates {
                 } catch {
                     $SvcErrors += "Set-MpPreference (RealtimeMonitoring) failed: $($_.Exception.Message)"
                 }
-                return $SvcErrors
+                return @($SvcErrors)
             }
 
             $SvcErrors = if ($IsLocal) {
@@ -590,7 +612,7 @@ function Install-DefenderUpdates {
             } else {
                 Invoke-Command -Session $Session -ScriptBlock $ServiceBlock -ErrorAction Stop
             }
-            foreach ($err in @($SvcErrors)) { if ($err) { $StepErrors.Add($err) } }
+            foreach ($err in @($SvcErrors)) { if ($err) { $StepErrors.Add([string]$err) } }
 
             $SignatureBlock = {
                 param($Path)
@@ -609,7 +631,7 @@ function Install-DefenderUpdates {
             } else {
                 Invoke-Command -Session $Session -ArgumentList $UpdatePath -ScriptBlock $SignatureBlock -ErrorAction Stop
             }
-            if ($SigErr) { $StepErrors.Add($SigErr) }
+            if ($SigErr) { $StepErrors.Add([string]$SigErr) }
 
             $ReportBlock = {
                 $Retry = 0
@@ -619,6 +641,7 @@ function Install-DefenderUpdates {
                     Start-Sleep -Seconds 2
                     $Retry++
                 }
+                return $null
             }
 
             $FinalReport = if ($IsLocal) { & $ReportBlock } else { Invoke-Command -Session $Session -ScriptBlock $ReportBlock -ErrorAction SilentlyContinue }
@@ -630,8 +653,10 @@ function Install-DefenderUpdates {
                 }
             }
             elseif ($FinalReport) {
-                $EngineOut = if ($RemoteStatus.EngineVer -ne $FinalReport.AMEngineVersion) { "$($RemoteStatus.EngineVer) -> $($FinalReport.AMEngineVersion)" } else { "$($FinalReport.AMEngineVersion) (Current)" }
-                $SigOut    = if ($RemoteStatus.SignatureVer -ne $FinalReport.AntivirusSignatureVersion) { "$($RemoteStatus.SignatureVer) -> $($FinalReport.AntivirusSignatureVersion)" } else { "$($FinalReport.AntivirusSignatureVersion) (Current)" }
+                $FinalEngine = [string]$FinalReport.AMEngineVersion
+                $FinalSig    = [string]$FinalReport.AntivirusSignatureVersion
+                $EngineOut = if ($RemoteStatus.EngineVer -ne $FinalEngine) { "$($RemoteStatus.EngineVer) -> $FinalEngine" } else { "$FinalEngine (Current)" }
+                $SigOut    = if ($RemoteStatus.SignatureVer -ne $FinalSig) { "$($RemoteStatus.SignatureVer) -> $FinalSig" } else { "$FinalSig (Current)" }
                 Write-Host "`t[Report] (Engine: $EngineOut`t`tSignatures: $SigOut)" -ForegroundColor Green
                 if ($PlatformWasUpdated) {
                     Write-Host "`t[Success] (Platform updated to $($Match.Version). REBOOT REQUIRED to complete.)" -ForegroundColor Yellow
@@ -642,7 +667,7 @@ function Install-DefenderUpdates {
         } catch {
             Write-Host "`t[Failure] ($($_.Exception.Message))" -ForegroundColor Red
         } finally {
-            if ($Session) { Remove-PSSession $Session }
+            if ($Session) { Remove-PSSession $Session -ErrorAction SilentlyContinue }
         }
     }
 }
@@ -671,7 +696,7 @@ function Get-RebootStatus {
         }
         else {
             $Rename = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name PendingFileRenameOperations -ErrorAction SilentlyContinue
-            if ($Rename.PendingFileRenameOperations) {
+            if ($Rename -and ($Rename.PSObject.Properties.Name -contains "PendingFileRenameOperations") -and $Rename.PendingFileRenameOperations) {
                 $Status.NeedsReboot = $true
                 $Status.Trigger = "Pending File Rename"
             }
@@ -999,8 +1024,11 @@ if ($Scan) {
             }
 
             $JobPayload = $JobOutcome.Output
+            if (-not $JobPayload) {
+                throw [System.Management.Automation.RuntimeException]::new("Scan job returned no output.")
+            }
             $HostResult = $JobPayload.Data
-            $WarnText = $JobPayload.Warnings
+            $WarnText = @($JobPayload.Warnings)
 
             $connFail = $WarnText | Where-Object {
                 $_ -match 'Start-JobProcess' -or $_ -match 'WSMan' -or
@@ -1009,7 +1037,7 @@ if ($Scan) {
             if ($connFail) {
                 throw [System.Management.Automation.RuntimeException]::new("Unreachable via WSMan: $($connFail -join ' | ')")
             }
-            $MissingCount = ($HostResult.KBUpdate | Where-Object { $_ } | Sort-Object -Unique).Count
+            $MissingCount = @($HostResult | ForEach-Object { $_.KBUpdate } | Where-Object { $_ } | Sort-Object -Unique).Count
             Write-Host "[Success] ($MissingCount missing) [$ScanDurationStr]" -ForegroundColor Green
             $HostResult # emit to $ScanResults
         } catch {
@@ -1038,7 +1066,7 @@ if ($Scan) {
         $ReportPath = Join-Path $Results -ChildPath "Full_Compliance_Report_$((Get-Date).ToString('yyyyMMdd_HHmm')).csv"
         $MissingKBsPath = Join-Path -Path $Results -ChildPath "MissingKBs_$((Get-Date).ToString('yyyyMMdd_HHmm')).txt"
         $ScanResults | Export-Csv -Path $ReportPath -NoTypeInformation
-        $NewKBs = $ScanResults.KBUpdate | Where-Object { $_ } | Sort-Object -Unique
+        $NewKBs = @($ScanResults | ForEach-Object { $_.KBUpdate } | Where-Object { $_ } | Sort-Object -Unique)
         $NewKBs | Out-File -FilePath $MissingKBsPath
         Write-Host "[Success] (Scan complete. Detailed report saved to $ReportPath)" -ForegroundColor Green
         Write-Host "Copy the ScanResults folder to your online host for downloading." -ForegroundColor Cyan
