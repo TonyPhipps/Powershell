@@ -14,7 +14,7 @@
 .OUTPUTS
     [PSCustomObject] containing telemetry metadata for each processed card asset.
 .EXAMPLE
-    Get-MtgPicsArt -OutputPath "D:\MtgArt" -StartSetId 1 -EndSetId 150
+    .\Get-MtgPicsArt -OutputPath "F:\GoogleDrive\Tony\Projects\Magic\art" -StartSetId -2 -EndSetId 600
 #>
 
 [CmdletBinding()]
